@@ -42,11 +42,14 @@ public final class PlayerActivity extends Activity {
   private MusicLyrics lyrics;
   private boolean seekingNext = false, released = false;
   private boolean resumeWhenForeground = true, foreground;
-  private boolean recoveryScheduled, progressErrorShown;
+  private boolean recoveryScheduled, recoveringStall, progressErrorShown, errorVisible;
   private int operationGeneration;
   private Runnable retry;
   private final Set<String> failedLiveLines = new HashSet<>();
-  private long liveBufferingSince;
+  private long liveBufferingSince, videoBufferingSince;
+  private final Set<String> failedVideoLines = new HashSet<>();
+  private int alternateAttempts;
+  private AlertDialog sourceDialog;
   private boolean audioChoiceApplied, subtitleChoiceApplied;
   private final NextEpisodePrefetch<JSONObject> nextAhead = new NextEpisodePrefetch<>();
   private final ExecutorService nextResolver = Executors.newSingleThreadExecutor(r -> new Thread(r, "yingxia-next"));
@@ -127,6 +130,7 @@ public final class PlayerActivity extends Activity {
     pad(actions, 24, 10);
     spaced(actions, button(this, "返回", this::finish), 8);
     spaced(actions, button(this, play.optBoolean("live") ? "频道 / 线路" : "选集", this::episodes), 8);
+    if (catalogVideo()) spaced(actions, button(this, "换源", this::changeSource), 8);
     spaced(actions, button(this, "音轨 / 字幕", this::tracks), 8);
     spaced(actions, button(this, "清晰度", this::qualities), 8);
     spaced(actions, button(this, "倍速", this::speed), 8);
@@ -143,12 +147,13 @@ public final class PlayerActivity extends Activity {
         8);
     FrameLayout.LayoutParams ap = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
     ap.bottomMargin = dp(this, 100);
-    root.addView(actions, ap);
+    HorizontalScrollView strip = rail(this, actions);
+    root.addView(strip, ap);
     view.setControllerVisibilityListener(
         (PlayerView.ControllerVisibilityListener)
             visibility -> {
               chrome.setVisibility(visibility);
-              actions.setVisibility(visibility);
+              strip.setVisibility(visibility);
             });
     view.requestFocus();
     if (play.optBoolean("music")) {
@@ -277,23 +282,32 @@ public final class PlayerActivity extends Activity {
             if (!fallbackLive()) scheduleRecovery(error, position);
           }
 
+          @Override public void onPlayWhenReadyChanged(boolean ready, int reason) {
+            if (!ready && !released && !seekingNext && !recoveryScheduled) save();
+          }
+
           @Override public void onTracksChanged(Tracks tracks) { restoreTrackChoices(); }
 
           @Override
           public void onPlaybackStateChanged(int state) {
+            if (state == Player.STATE_READY && recoveringStall) cancelRecovery();
             if (play.optBoolean("live")) {
               liveBufferingSince = state == Player.STATE_BUFFERING ? SystemClock.elapsedRealtime() : 0;
             }
             if (state == Player.STATE_ENDED && !seekingNext) {
               if (play.optBoolean("live")) {
                 if (!fallbackLive()) scheduleRecovery(new IOException("直播流已中断"), 0);
-              } else next();
+              } else { save(); next(); }
             }
           }
         });
   }
 
   private void loadCurrent() {
+    videoBufferingSince = 0;
+    recoveringStall = false;
+    if (catalogVideo()) subtitle.setText(play.optString("episode") + " · "
+        + Json.child(play, "site").optString("name") + " · " + Json.child(play, "episodeInfo").optString("flag"));
     try {
       MediaItem.Builder item =
           OfflineService.playbackItem(this, play).buildUpon()
@@ -357,6 +371,7 @@ public final class PlayerActivity extends Activity {
     if (!foreground || released || recoveryScheduled || seekingNext || isFinishing()) return;
     boolean canRetry = !(failure instanceof PlaybackException) || retryable((PlaybackException) failure);
     PlaybackRecovery.Decision decision = recovery.afterFailure(canRetry, position / 1000.0);
+    if ((decision == null || recovery.attempts() > 1) && fallbackVideo(position)) return;
     if (decision == null) {
       showPlaybackError(failure, position);
       return;
@@ -376,19 +391,20 @@ public final class PlayerActivity extends Activity {
 
   private void refreshAddress(long position) {
     final int generation = operationGeneration;
+    final JSONObject original = play;
     nextAhead.clear();
     app()
         .io
         .execute(
             () -> {
               try {
-                JSONObject saved = Json.copy(play);
+                JSONObject saved = Json.copy(original);
                 saved.put("position", position).put("completed", false);
                 JSONObject refreshed;
-                if (play.optBoolean("music")) {
+                if (original.optBoolean("music")) {
                   refreshed = new MusicClient().play(saved);
-                } else if (Json.child(play, "site").length() > 0) {
-                  refreshed = app().engine.resume(saved);
+                } else if (Json.child(original, "site").length() > 0) {
+                  refreshed = app().engine.resume(saved, false);
                 } else {
                   refreshed = saved;
                 }
@@ -413,23 +429,35 @@ public final class PlayerActivity extends Activity {
   }
 
   private void showPlaybackError(Exception failure, long position) {
+    if (errorVisible || isFinishing()) return;
+    errorVisible = true;
     String reason = failure instanceof PlaybackException
         ? ((PlaybackException) failure).getErrorCodeName() : Json.message(failure);
     new AlertDialog.Builder(this)
         .setTitle("暂时无法播放")
+        .setOnDismissListener(dialog -> errorVisible = false)
         .setMessage(reason + "\n请手动重试，或选择其他线路。")
         .setPositiveButton(
             "重试",
             (dialog, which) -> {
               recovery = new PlaybackRecovery();
-              scheduleRecovery(failure, position);
+              failedVideoLines.clear();
+              alternateAttempts = 0;
+              if (catalogVideo()) { recoveryScheduled = true; refreshAddress(position); }
+              else scheduleRecovery(failure, position);
             })
-        .setNeutralButton("选集", (dialog, which) -> episodes())
+        .setNeutralButton(catalogVideo() ? "换源 / 选集" : "选集", (dialog, which) -> {
+          if (!catalogVideo()) episodes();
+          else new AlertDialog.Builder(this).setItems(new String[]{"其他片源", "本源选集"},
+              (d, i) -> { if (i == 0) changeSource(); else episodes(); }).show();
+        })
         .setNegativeButton("返回", (dialog, which) -> finish())
         .show();
   }
 
   private void cancelRecovery() {
+    recoveringStall = false;
+    if (recoveryScheduled) operationGeneration++;
     if (retry != null) handler.removeCallbacks(retry);
     recoveryScheduled = false;
   }
@@ -439,13 +467,13 @@ public final class PlayerActivity extends Activity {
         @Override
         public void run() {
           if (released || player == null) return;
-          save();
+          if (player.isPlaying()) save(false);
           prefetchNext();
           long duration = player.getDuration(),
               outro = app().repository.settings.getInt("outro", 0) * 1000L;
           if (!play.optBoolean("live")
               && !play.optBoolean("music")
-              && outro > 0
+              && player.isPlaying() && outro > 0
               && duration > 0
               && player.getCurrentPosition() > duration - outro
               && !seekingNext) next();
@@ -465,6 +493,16 @@ public final class PlayerActivity extends Activity {
             liveBufferingSince = SystemClock.elapsedRealtime();
             if (!fallbackLive()) scheduleRecovery(new IOException("直播缓冲超时"), 0);
           }
+          if (!errorVisible && catalogVideo() && player.getPlaybackState() == Player.STATE_BUFFERING
+              && player.getPlayWhenReady() && !recoveryScheduled && !seekingNext) {
+            long now = SystemClock.elapsedRealtime();
+            if (videoBufferingSince == 0) videoBufferingSince = now;
+            if (now - videoBufferingSince >= 20_000) {
+              videoBufferingSince = now;
+              recoveringStall = true;
+              scheduleRecovery(new IOException("点播缓冲超时"), player.getCurrentPosition());
+            }
+          } else videoBufferingSince = 0;
           updateLyrics();
           Double target =
               skipPass.target(
@@ -480,35 +518,50 @@ public final class PlayerActivity extends Activity {
         }
       };
 
-  private void save() {
+  private void save() { save(true); }
+
+  private void save(boolean flush) {
     if (player == null || play.optBoolean("live")) return;
     try {
-      app().repository.progress(play, player.getCurrentPosition(), Math.max(0, player.getDuration()));
-      progressErrorShown = false;
+      app().repository.videoProgress(play, player.getCurrentPosition(), Math.max(0, player.getDuration()),
+          flush, () -> runOnUiThread(this::saveFailed));
     } catch (RuntimeException error) {
       android.util.Log.e("Yingxia.Player", "Cannot persist playback progress", error);
-      if (!progressErrorShown) {
-        progressErrorShown = true;
-        Toast.makeText(this, "播放进度保存失败：" + Json.message(error), Toast.LENGTH_LONG).show();
-      }
+      saveFailed();
     }
+  }
+
+  private void saveFailed() {
+    if (released || progressErrorShown) return;
+    progressErrorShown = true;
+    Toast.makeText(this, "播放进度保存失败", Toast.LENGTH_LONG).show();
+  }
+
+  private boolean catalogVideo() {
+    return !play.optBoolean("live") && !play.optBoolean("music") && !play.optBoolean("complete")
+        && play.has("episodeInfo") && play.has("video") && play.has("site");
   }
 
   private void episodes() {
     if (play.optBoolean("live")) { liveMenu(); return; }
     List<JSONObject> episodes = Json.objects(Json.array(play.opt("episodes")));
     if (episodes.isEmpty()) {
-      Toast.makeText(this, "没有其他集数", android.widget.Toast.LENGTH_SHORT).show();
+      Toast.makeText(this, "没有其他集数", Toast.LENGTH_SHORT).show();
       return;
     }
+    save();
+    JSONObject history = app().repository.history(play.optString("historyId"));
+    JSONObject current = Json.child(play, "episodeInfo");
     String[] labels = new String[episodes.size()];
-    for (int i = 0; i < labels.length; i++)
-      labels[i] = episodes.get(i).optString("flag") + " · " + episodes.get(i).optString("name");
-    new AlertDialog.Builder(this)
-        .setTitle("选集 / 切换线路")
-        .setItems(labels, (d, i) -> switchTo(episodes.get(i)))
-        .setNegativeButton("取消", null)
-        .show();
+    int selected = 0;
+    for (int i = 0; i < labels.length; i++) {
+      JSONObject e = episodes.get(i);
+      if (e.optString("id").equals(current.optString("id"))) selected = i;
+      labels[i] = e.optString("flag") + " · " + PlaybackHistory.label(history, e);
+    }
+    new AlertDialog.Builder(this).setTitle("选集 / 切换线路")
+        .setSingleChoiceItems(labels, selected, (d, i) -> { d.dismiss(); switchTo(episodes.get(i)); })
+        .setNegativeButton("取消", null).show();
   }
 
   private boolean next() {
@@ -521,59 +574,160 @@ public final class PlayerActivity extends Activity {
   }
 
   private void switchTo(JSONObject episode) {
-    if (seekingNext) return;
+    JSONObject current = Json.child(play, "episodeInfo");
+    boolean same = VideoMatch.sameEpisode(current, episode, Json.objects(Json.array(play.opt("episodes"))));
+    long position = same ? player.getCurrentPosition() : PlaybackHistory.position(
+        app().repository.history(play.optString("historyId")), episode);
+    changeEpisode(Json.child(play, "site"), Json.child(play, "video"), episode, position, false);
+  }
+
+  private boolean fallbackVideo(long position) {
+    if (!catalogVideo() || alternateAttempts >= 2) return false;
+    JSONObject current = Json.child(play, "episodeInfo");
+    failedVideoLines.add(current.optString("flag"));
+    JSONObject alt = VideoMatch.alternate(current, Json.objects(Json.array(play.opt("episodes"))), failedVideoLines);
+    if (alt == null) return false;
+    alternateAttempts++;
+    Toast.makeText(this, "尝试同集备用线路 · " + alt.optString("flag"), Toast.LENGTH_SHORT).show();
+    changeEpisode(Json.child(play, "site"), Json.child(play, "video"), alt, position, true);
+    return true;
+  }
+
+  private void changeEpisode(JSONObject site, JSONObject video, JSONObject episode, long position,
+      boolean automatic) {
+    if (seekingNext || released) return;
     save();
     cancelRecovery();
+    if (!automatic) { failedVideoLines.clear(); alternateAttempts = 0; }
     seekingNext = true;
-    final int generation = ++operationGeneration;
-    final Future<JSONObject> prepared = nextAhead.take(episodeKey(episode), SystemClock.elapsedRealtime());
-    final int requestedQuality = play.optInt("quality", 0);
-    final boolean wasPlaying = player == null || player.getPlayWhenReady();
-    if (player != null) player.pause();
-    JSONObject site = Json.child(play, "site"), video = Json.child(play, "video");
-    app()
-        .io
-        .execute(
-            () -> {
-              try {
-                JSONObject result = null;
-                if (prepared != null) {
-                  try { result = prepared.get(); }
-                  catch (ExecutionException | CancellationException ignored) { /* resolve again below */ }
-                }
-                if (result == null) result = app().engine.playback(site, video, episode, requestedQuality);
-                final JSONObject resolved = result;
-                runOnUiThread(
-                    () -> {
-                      if (generation != operationGeneration || isFinishing()) return;
-                      play = resolved;
-                      resume = 0;
-                      recovery = new PlaybackRecovery();
-                      title.setText(play.optString("name"));
-                      subtitle.setText(play.optString("episode"));
-                      loadCurrent();
-                      if (!wasPlaying) player.pause();
-                      seekingNext = false;
-                    });
-              } catch (Exception e) {
-                android.util.Log.w("Yingxia.Player", "Cannot switch episode", e);
-                runOnUiThread(
-                    () -> {
-                      if (generation != operationGeneration || isFinishing()) return;
-                      seekingNext = false;
-                      Toast.makeText(this, Json.message(e), Toast.LENGTH_LONG).show();
-                      if (wasPlaying && player != null) player.play();
-                    });
-              }
-            });
+    int generation = ++operationGeneration;
+    Future<JSONObject> prepared = nextAhead.take(episodeKey(site, video, episode), SystemClock.elapsedRealtime());
+    boolean sameLine = site.optString("id").equals(Json.child(play, "site").optString("id"))
+        && episode.optString("flag").equals(Json.child(play, "episodeInfo").optString("flag"));
+    int quality = sameLine ? play.optInt("quality", 0) : 0;
+    boolean wasPlaying = player.getPlayWhenReady();
+    player.pause();
+    app().io.execute(() -> {
+      try {
+        JSONObject result = null;
+        if (prepared != null) {
+          try { result = prepared.get(); }
+          catch (ExecutionException | CancellationException ignored) { /* resolve again below */ }
+        }
+        if (result == null) result = automatic ? app().engine.playback(site, video, episode, quality)
+            : app().engine.resolveEpisode(site, video, episode, quality);
+        final JSONObject resolved = result;
+        runOnUiThread(() -> {
+          if (generation != operationGeneration || isFinishing()) return;
+          play = resolved;
+          resume = position;
+          recovery = new PlaybackRecovery();
+          title.setText(play.optString("name"));
+          subtitle.setText(play.optString("episode"));
+          seekingNext = false;
+          loadCurrent();
+          if (!foreground) resumeWhenForeground = wasPlaying;
+          if (!wasPlaying) player.pause();
+        });
+      } catch (Exception error) {
+        runOnUiThread(() -> {
+          if (generation != operationGeneration || isFinishing()) return;
+          seekingNext = false;
+          if (!foreground) { resumeWhenForeground = wasPlaying; return; }
+          if (wasPlaying && player != null) player.play();
+          if (automatic) {
+            failedVideoLines.add(episode.optString("flag"));
+            if (!fallbackVideo(position)) showPlaybackError(error, position);
+          } else Toast.makeText(this, Json.message(error), Toast.LENGTH_LONG).show();
+        });
+      }
+    });
+  }
+
+  private void changeSource() {
+    if (!catalogVideo() || seekingNext) return;
+    JSONObject wanted = Json.child(play, "video");
+    List<JSONObject> sites = VideoSearch.candidates(wanted, Json.child(play, "site").optString("id"));
+    if (sites.isEmpty()) {
+      Toast.makeText(this, "暂无其他可用片源", Toast.LENGTH_SHORT).show();
+      return;
+    }
+    List<VideoGroups.Source> matches = new ArrayList<>();
+    ArrayAdapter<String> labels = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1);
+    VideoSearch search = new VideoSearch(sites);
+    if (sourceDialog != null) sourceDialog.dismiss();
+    int generation = operationGeneration;
+    AlertDialog dialog = new AlertDialog.Builder(this).setTitle("正在查找其他片源…")
+        .setAdapter(labels, (d, index) -> {
+          if (generation == operationGeneration) loadSource(matches.get(index));
+        }).setNegativeButton("返回", null).show();
+    sourceDialog = dialog;
+    dialog.setOnDismissListener(d -> {
+      search.cancel();
+      if (sourceDialog == dialog) sourceDialog = null;
+    });
+    search.start(play.optString("name"), (site, videos, done) -> {
+      if (generation != operationGeneration) { dialog.dismiss(); return; }
+      if (videos != null) for (JSONObject video : videos) {
+        if (!VideoMatch.compatible(wanted, video)) continue;
+        VideoGroups.Source source = new VideoGroups.Source(site, video);
+        matches.add(source);
+        labels.add(source.label());
+        if (labels.getCount() == 1) {
+          dialog.getListView().requestFocus();
+          dialog.getListView().setSelection(0);
+        }
+      }
+      if (done) dialog.setTitle(matches.isEmpty() ? "未找到同名片源" : "选择其他片源");
+    });
+  }
+
+  private void loadSource(VideoGroups.Source source) {
+    int generation = operationGeneration;
+    Toast.makeText(this, "正在匹配当前集…", Toast.LENGTH_SHORT).show();
+    app().io.execute(() -> {
+      try {
+        JSONObject video = app().engine.detail(source.site, source.video);
+        List<JSONObject> episodes = Catalog.episodes(video);
+        if (episodes.isEmpty() || !VideoMatch.compatible(source.video, video))
+          throw new IOException("此片源未返回匹配的选集");
+        runOnUiThread(() -> {
+          if (generation != operationGeneration || !foreground || isFinishing() || seekingNext) return;
+          JSONObject wanted = Json.child(play, "video");
+          if (!VideoMatch.compatible(wanted, video)) {
+            Toast.makeText(this, "片源详情与当前影片不符", Toast.LENGTH_SHORT).show();
+            return;
+          }
+          JSONObject current = Json.child(play, "episodeInfo");
+          JSONObject match = VideoMatch.find(current, episodes);
+          if (match != null && VideoMatch.confirmed(wanted, video)) {
+            changeEpisode(source.site, video, match, player.getCurrentPosition(), false);
+            return;
+          }
+          String[] labels = new String[episodes.size()];
+          for (int i = 0; i < labels.length; i++) labels[i] = episodes.get(i).optString("flag")
+              + " · " + episodes.get(i).optString("name");
+          new AlertDialog.Builder(this).setTitle("请确认同一集 · " + current.optString("name"))
+              .setItems(labels, (d, i) -> {
+                if (generation == operationGeneration)
+                  changeEpisode(source.site, video, episodes.get(i), player.getCurrentPosition(), false);
+              }).setNegativeButton("取消", null).show();
+        });
+      } catch (Exception error) {
+        runOnUiThread(() -> {
+          if (generation == operationGeneration && foreground)
+            Toast.makeText(this, Json.message(error), Toast.LENGTH_LONG).show();
+        });
+      }
+    });
   }
 
   private long seekMillis() {
     return Math.max(5, Math.min(60, app().repository.settings.getInt("player.seekSeconds", 10))) * 1000L;
   }
 
-  private String episodeKey(JSONObject episode) {
-    return Json.child(play, "site").optString("id") + "|" + Json.child(play, "video").optString("vod_id")
+  private String episodeKey(JSONObject site, JSONObject video, JSONObject episode) {
+    return site.optString("id") + "|" + video.optString("vod_id")
         + "|" + episode.optString("id") + "|" + episode.optString("flag") + "|" + play.optInt("quality", 0);
   }
   private void prefetchNext() {
@@ -586,7 +740,7 @@ public final class PlayerActivity extends Activity {
     if (episode == null) return;
     JSONObject site = Json.copy(Json.child(play, "site")), video = Json.copy(Json.child(play, "video"));
     int quality = play.optInt("quality", 0);
-    nextAhead.begin(episodeKey(episode), SystemClock.elapsedRealtime(),
+    nextAhead.begin(episodeKey(site, video, episode), SystemClock.elapsedRealtime(),
         () -> app().engine.playback(site, video, episode, quality), nextResolver);
   }
 
@@ -854,6 +1008,7 @@ public final class PlayerActivity extends Activity {
   @Override
   protected void onStop() {
     foreground = false;
+    if (sourceDialog != null) sourceDialog.dismiss();
     super.onStop();
     nextAhead.clear();
     cancelRecovery();

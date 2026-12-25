@@ -473,22 +473,61 @@ public final class SpiderEngine {
     return play;
   }
 
+  public JSONObject detail(JSONObject site, JSONObject listed) throws Exception {
+    if (site.length() == 0 || listed.optString("vod_id").isEmpty()) return listed;
+    List<JSONObject> list = Catalog.videos(call(site, Json.obj("ids", listed.optString("vod_id"))));
+    if (list.isEmpty()) throw new IOException("此点播源没有返回影片详情");
+    JSONObject video = list.get(0);
+    for (JSONObject result : list)
+      if (listed.optString("vod_id").equals(result.optString("vod_id"))) { video = result; break; }
+    for (String key : new String[]{"vod_pic", "vod_name", "vod_year", "type_name"})
+      if (video.optString(key).isEmpty() && listed.has(key)) video.put(key, listed.optString(key));
+    return video;
+  }
+
+  /** Initial resolution may fail before a Media3 player exists. Limit fallback to this title. */
+  public JSONObject resolveEpisode(JSONObject site, JSONObject video, JSONObject episode, int quality)
+      throws Exception {
+    Set<String> failed = new HashSet<>();
+    List<JSONObject> episodes = null;
+    while (true) {
+      try {
+        return playback(site, video, episode, quality);
+      } catch (Exception error) {
+        if (error instanceof InterruptedException || Thread.currentThread().isInterrupted()
+            || "已取消网页解析".equals(error.getMessage())
+            || JarCallGuard.isBusy(error) || failed.size() >= 2) throw error;
+        if (episodes == null) episodes = Catalog.episodes(video);
+        failed.add(episode.optString("flag"));
+        JSONObject alternate = VideoMatch.alternate(episode, episodes, failed);
+        if (alternate == null) throw error;
+        episode = alternate;
+        quality = 0;
+      }
+    }
+  }
+
   public JSONObject resume(JSONObject saved) throws Exception {
+    return resume(saved, true);
+  }
+
+  public JSONObject resume(JSONObject saved, boolean allowFallback) throws Exception {
     JSONObject oldSite = Json.child(saved, "site");
     JSONObject currentSite = YingxiaApp.get().repository.site(oldSite.optString("id"));
     if (currentSite.length() == 0) currentSite = oldSite;
-    String videoId = Json.child(saved, "video").optString("vod_id");
-    List<JSONObject> videos = Catalog.videos(call(currentSite, Json.obj("ids", videoId)));
-    if (videos.isEmpty()) throw new IOException("来源没有返回此影片，请重新搜索");
-    JSONObject video = videos.get(0), oldEpisode = Json.child(saved, "episodeInfo");
-    for (JSONObject episode : Catalog.episodes(video)) {
-      if (episode.optString("name").equals(oldEpisode.optString("name"))
-          && episode.optString("flag").equals(oldEpisode.optString("flag"))) {
-        JSONObject play = playback(currentSite, video, episode, saved.optInt("quality", 0));
-        play.put("position", saved.optBoolean("completed") ? 0 : saved.optLong("position"));
-        return play;
-      }
-    }
-    throw new IOException("来源的集数已变化，请在详情页重新选集");
+    JSONObject video = detail(currentSite, Json.child(saved, "video"));
+    JSONObject previous = Json.child(saved, "video");
+    if (!previous.optString("vod_id").equals(video.optString("vod_id"))
+        && !VideoMatch.confirmed(previous, video)) throw new IOException("来源的影片已变化，请重新选择");
+    JSONObject old = Json.child(saved, "episodeInfo");
+    JSONObject episode = VideoMatch.find(old, Catalog.episodes(video));
+    if (episode == null) throw new IOException("来源的集数已变化，请在详情页重新选集");
+    boolean same = episode.optString("flag").equals(old.optString("flag"));
+    if (!allowFallback && !same) throw new IOException("原播放线路已失效");
+    int quality = same ? saved.optInt("quality", 0) : 0;
+    JSONObject play = allowFallback ? resolveEpisode(currentSite, video, episode, quality)
+        : playback(currentSite, video, episode, quality);
+    play.put("position", saved.optBoolean("completed") ? 0 : saved.optLong("position"));
+    return play;
   }
 }

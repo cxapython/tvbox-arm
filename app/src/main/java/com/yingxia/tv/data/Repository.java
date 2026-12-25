@@ -6,6 +6,7 @@ import com.yingxia.tv.core.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.*;
 import org.json.*;
 
 /** Local, atomic snapshots. An unsuccessful refresh never replaces a working subscription. */
@@ -15,6 +16,10 @@ public final class Repository {
   private final Context context;
   private final AtomicFile file;
   private JSONObject state;
+  private final ScheduledExecutorService historyWriter = Executors.newSingleThreadScheduledExecutor(
+      r -> new Thread(r, "yingxia-history"));
+  private ScheduledFuture<?> pendingHistory;
+  private boolean historyDirty;
   private final SourceSupport sourceSupport;
   public final SharedPreferences settings;
 
@@ -75,6 +80,7 @@ public final class Repository {
       out = file.startWrite();
       out.write(state.toString().getBytes(StandardCharsets.UTF_8));
       file.finishWrite(out);
+      historyDirty = false;
     } catch (IOException e) {
       if (out != null) file.failWrite(out);
       throw e;
@@ -196,10 +202,58 @@ public final class Repository {
     return new JSONObject();
   }
 
+  /** Prefer an exact catalog id. A newer, confirmed copy may carry progress after a source switch. */
+  public synchronized JSONObject videoHistory(String id, JSONObject video) {
+    String key = VideoMatch.year(video).isEmpty() ? "" : VideoMatch.groupKey(video);
+    for (JSONObject item : Json.objects(list("history"))) {
+      if (id.equals(item.optString("id"))) return item;
+      JSONObject other = item.optJSONObject("video");
+      if (other != null && item.has("episodeInfo") && !key.isEmpty()
+          && key.equals(VideoMatch.groupKey(other))
+          && isSourceVisible(Json.child(item, "site"))) return item;
+    }
+    return new JSONObject();
+  }
+
   public synchronized void progress(JSONObject play, long position, long duration) {
     if (position < 1000) return;
     JSONObject item = PlaybackHistory.entry(play, position, duration, System.currentTimeMillis());
     save("history", PlaybackHistory.upsert(list("history"), item));
+  }
+
+  /** Update in-memory progress immediately; coalesce disk snapshots until pause, switch or stop. */
+  public synchronized void videoProgress(JSONObject play, long position, long duration, boolean flush,
+      Runnable failed) {
+    if (position >= 1000) {
+      JSONObject old = history(play.optString("historyId", play.optString("id")));
+      if (old.optLong("position") != position || old.optLong("duration") != duration
+          || !VideoMatch.markKey(Json.child(old, "episodeInfo")).equals(
+              VideoMatch.markKey(Json.child(play, "episodeInfo")))) {
+        JSONObject item = PlaybackHistory.entry(play, position, duration, System.currentTimeMillis());
+        try {
+          state.put("history", PlaybackHistory.upsert(list("history"), item));
+          historyDirty = true;
+        } catch (JSONException ex) {
+          throw new IllegalStateException("无法更新进度", ex);
+        }
+      }
+    }
+    if (!historyDirty) return;
+    if (pendingHistory != null && !pendingHistory.isDone()) {
+      if (!flush) return;
+      pendingHistory.cancel(false);
+    }
+    pendingHistory = historyWriter.schedule(() -> {
+      synchronized (Repository.this) {
+        if (!historyDirty) return;
+        try {
+          persist();
+        } catch (Exception error) {
+          android.util.Log.e("Yingxia.History", "Cannot write history", error);
+          failed.run();
+        }
+      }
+    }, flush ? 0 : 10, TimeUnit.SECONDS);
   }
 
   public synchronized String export() {
