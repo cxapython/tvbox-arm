@@ -403,6 +403,177 @@ public final class RuntimeIntegrationTest extends ActivityInstrumentationTestCas
     media.delete();
   }
 
+  private void waitForView(String description, boolean click) throws Exception {
+    boolean[] found = {false};
+    long until = System.currentTimeMillis() + 8000;
+    while (!found[0] && System.currentTimeMillis() < until) {
+      getInstrumentation().runOnMainSync(() -> {
+        View target = find(getActivity().getWindow().getDecorView(), description);
+        found[0] = target != null;
+        if (found[0] && click) { target.requestFocus(); target.performClick(); }
+      });
+      if (!found[0]) Thread.sleep(100);
+    }
+    assertTrue("Missing " + description, found[0]);
+  }
+
+  private void openPage(String method, Class<?>[] types, Object... args) throws Exception {
+    java.lang.reflect.Method page = MainActivity.class.getDeclaredMethod(method, types);
+    page.setAccessible(true);
+    getInstrumentation().runOnMainSync(() -> {
+      try { page.invoke(getActivity(), args); }
+      catch (Exception error) { throw new AssertionError(error); }
+    });
+  }
+
+  private void finishVideo(PlayerActivity activity) throws Exception {
+    if (activity == null) return;
+    getInstrumentation().runOnMainSync(activity::finish);
+    // Do not restore the test library until the final onStop progress write has happened.
+    boolean[] destroyed = {false};
+    long until = System.currentTimeMillis() + 5000;
+    while (!destroyed[0] && System.currentTimeMillis() < until) {
+      getInstrumentation().runOnMainSync(() -> destroyed[0] = activity.isDestroyed());
+      if (!destroyed[0]) Thread.sleep(50);
+    }
+    assertTrue(destroyed[0]);
+  }
+
+  public void testGroupedSearchDiscoverAndChangeSourceWithLocalCatalogs() throws Exception {
+    app.repository.save("subscriptions", new JSONArray());
+    app.repository.save("history", new JSONArray());
+    JSONArray sites = new JSONArray();
+    for (String name : new String[]{"A", "B"}) sites.put(Json.obj("key", name, "name", name + "不卡",
+        "api", server.base() + "/api/" + name, "type", 1));
+    app.repository.importConfig(Json.obj("sites", sites).toString().getBytes(StandardCharsets.UTF_8),
+        server.base() + "/local", "本地测试");
+    openPage("searchPage", new Class<?>[]{String.class}, "山海之间");
+    waitForView("山海之间 · 2026 · 2 个片源", false);
+    waitForView("按影片 · 切换到按来源", true);
+    waitForView("山海之间", false);
+    JSONObject wanted = Json.obj("name", "山海之间", "year", "2026", "mediaType", "tv");
+    openPage("discoverDetail", new Class<?>[]{JSONObject.class, JSONObject.class}, wanted, wanted);
+    Instrumentation.ActivityMonitor monitor = getInstrumentation().addMonitor(PlayerActivity.class.getName(), null, false);
+    PlayerActivity activity = null;
+    try {
+      waitForView("立即播放", true);
+      activity = (PlayerActivity) monitor.waitForActivityWithTimeout(10000);
+      assertNotNull(activity);
+      java.lang.reflect.Field field = PlayerActivity.class.getDeclaredField("player"); field.setAccessible(true);
+      java.lang.reflect.Field data = PlayerActivity.class.getDeclaredField("play"); data.setAccessible(true);
+      PlayerActivity target = activity;
+      long until = System.currentTimeMillis() + 10000;
+      String[] startingSource = {null};
+      boolean[] ready = {false};
+      while (!ready[0] && System.currentTimeMillis() < until) {
+        getInstrumentation().runOnMainSync(() -> {
+          androidx.media3.exoplayer.ExoPlayer player = (androidx.media3.exoplayer.ExoPlayer) read(field, target);
+          if (player == null || !player.isPlaying()) return;
+          player.pause(); player.seekTo(6000);
+          ready[0] = true;
+          startingSource[0] = Json.child((JSONObject) read(data, target), "site").optString("name");
+          find(target.getWindow().getDecorView(), "换源").performClick();
+        });
+        Thread.sleep(100);
+      }
+      assertTrue(ready[0]);
+      java.lang.reflect.Field chooser = PlayerActivity.class.getDeclaredField("sourceDialog");
+      chooser.setAccessible(true);
+      boolean[] focused = {false};
+      until = System.currentTimeMillis() + 5000;
+      while (!focused[0] && System.currentTimeMillis() < until) {
+        getInstrumentation().runOnMainSync(() -> {
+          android.app.AlertDialog dialog = (android.app.AlertDialog) read(chooser, target);
+          focused[0] = dialog != null && dialog.getListView().isFocused()
+              && dialog.getListView().getSelectedItemPosition() == 0;
+        });
+        Thread.sleep(100);
+      }
+      assertTrue("Remote focus did not reach first source", focused[0]);
+      getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+      until = System.currentTimeMillis() + 6000;
+      boolean[] switched = {false};
+      while (!switched[0] && System.currentTimeMillis() < until) {
+        getInstrumentation().runOnMainSync(() -> {
+          JSONObject play = (JSONObject) read(data, target);
+          if (startingSource[0].equals(Json.child(play, "site").optString("name"))) return;
+          androidx.media3.exoplayer.ExoPlayer player = (androidx.media3.exoplayer.ExoPlayer) read(field, target);
+          assertEquals("第1集", play.optString("episode"));
+          assertEquals(6000L, player.getCurrentPosition());
+          assertFalse(player.getPlayWhenReady());
+          switched[0] = true;
+        });
+        Thread.sleep(100);
+      }
+      assertTrue("Did not switch catalog", switched[0]);
+    } finally {
+      getInstrumentation().removeMonitor(monitor);
+      finishVideo(activity);
+    }
+    waitForView("继续观看 第1集", false);
+  }
+
+  public void testSearchCancelDoesNotDispatchQueuedSourcesOrApplyStaleAnswers() throws Exception {
+    List<JSONObject> sites = new ArrayList<>();
+    for (int i = 0; i < 6; i++) sites.add(source("cancel-" + i, 1, "/api/slow"));
+    VideoSearch search = new VideoSearch(sites);
+    CountDownLatch stale = new CountDownLatch(1);
+    getInstrumentation().runOnMainSync(() -> search.start("山海", (site, videos, done) -> stale.countDown()));
+    try {
+      assertTrue(server.searchStarted.await(5, TimeUnit.SECONDS));
+      getInstrumentation().runOnMainSync(search::cancel);
+    } finally {
+      server.allowSearch.countDown();
+    }
+    assertFalse(stale.await(500, TimeUnit.MILLISECONDS));
+    assertEquals(2, server.searchRequests.get());
+    for (JSONObject site : sites) assertFalse(SourceHealth.shared().shouldSkip(SourceHealth.key(site)));
+  }
+
+  public void testVodFallbackPreservesEpisodeSeasonPositionAndHistory() throws Exception {
+    JSONObject site = source("vod-fallback", 1, "/api");
+    JSONObject video = server.video(1).put("vod_play_from", "坏线路$$其他季$$备用")
+        .put("vod_play_url", "S02E03$" + server.base() + "/bad.mp4$$S01E03$" + server.base()
+            + "/wrong.mp4$$S02E03$" + server.base() + "/playback.mp4");
+    JSONObject play = app.engine.playback(site, video, Catalog.episodes(video).get(0)).put("position", 5000);
+    Instrumentation.ActivityMonitor monitor = getInstrumentation().addMonitor(PlayerActivity.class.getName(), null, false);
+    PlayerActivity activity = null;
+    try {
+      getInstrumentation().runOnMainSync(() -> PlayerActivity.open(getActivity(), play));
+      activity = (PlayerActivity) monitor.waitForActivityWithTimeout(10000);
+      assertNotNull(activity);
+      java.lang.reflect.Field field = PlayerActivity.class.getDeclaredField("player"); field.setAccessible(true);
+      java.lang.reflect.Field data = PlayerActivity.class.getDeclaredField("play"); data.setAccessible(true);
+      PlayerActivity target = activity;
+      long deadline = System.currentTimeMillis() + 25000;
+      long[] firstFrame = {-1};
+      while (System.currentTimeMillis() < deadline && firstFrame[0] < 0) {
+        getInstrumentation().runOnMainSync(() -> {
+          androidx.media3.exoplayer.ExoPlayer player = (androidx.media3.exoplayer.ExoPlayer) read(field, target);
+          if (player != null && player.isPlaying() && player.getVideoDecoderCounters() != null
+              && player.getVideoDecoderCounters().renderedOutputBufferCount > 0) {
+            firstFrame[0] = player.getCurrentPosition();
+            player.pause();
+          }
+        });
+        Thread.sleep(100);
+      }
+      assertTrue("First frame was at " + firstFrame[0], firstFrame[0] >= 5000);
+      JSONObject current = (JSONObject) read(data, target);
+      assertEquals("备用", current.getJSONObject("episodeInfo").getString("flag"));
+      assertEquals("S02E03", current.getString("episode"));
+      String id = play.getString("historyId");
+      assertTrue(app.repository.history(id).optLong("position") >= 5000);
+      long until = System.currentTimeMillis() + 5000;
+      while (System.currentTimeMillis() < until
+          && new Repository(app).history(id).optLong("position") < 5000) Thread.sleep(100);
+      assertTrue(new Repository(app).history(id).optLong("position") >= 5000);
+    } finally {
+      getInstrumentation().removeMonitor(monitor);
+      finishVideo(activity);
+    }
+  }
+
   public void testLiveFallbackKeepsChannelIdentityAndPlaysAlternate() throws Exception {
     JSONObject bad = Json.obj("id", "fixture-channel", "name", "测试直播", "group", "测试", "live", true,
         "url", server.base() + "/not-video");
@@ -633,6 +804,8 @@ public final class RuntimeIntegrationTest extends ActivityInstrumentationTestCas
 
   private final class Fixture implements AutoCloseable {
     final ServerSocket socket;
+    final CountDownLatch searchStarted = new CountDownLatch(2), allowSearch = new CountDownLatch(1);
+    final java.util.concurrent.atomic.AtomicInteger searchRequests = new java.util.concurrent.atomic.AtomicInteger();
     final ExecutorService pool = Executors.newFixedThreadPool(3);
     volatile boolean running = true;
 
@@ -712,6 +885,11 @@ public final class RuntimeIntegrationTest extends ActivityInstrumentationTestCas
         if (path.startsWith("/headers")) body = requestHeaders.toString();
         else if (path.startsWith("/config")) body = config();
         else if (path.startsWith("/api")) {
+          if (path.startsWith("/api/slow")) {
+            searchRequests.incrementAndGet();
+            searchStarted.countDown();
+            allowSearch.await(8, TimeUnit.SECONDS);
+          }
           JSONArray list = new JSONArray();
           if (path.contains("ids=")) list.put(video(1));
           else for (int i = 1; i <= 8; i++) list.put(video(i));

@@ -180,6 +180,10 @@ public final class Catalog {
       String shown = labels.get(e.optString("id"));
       if (shown != null)
         try {
+          // A line with a single season hides it in the short label, not in its identity.
+          Mark mark = marked(episodeNameClean(e.optString("name")));
+          if (mark != null && mark.season != null)
+            e.put("seasonEpisode", "s" + mark.season + "e" + mark.episode);
           e.put("name", shown);
         } catch (JSONException broken) {
           throw new IllegalStateException("无法压缩剧集标签", broken);
@@ -297,7 +301,7 @@ public final class Catalog {
     return null;
   }
 
-  private static Integer chineseNumber(String text) {
+  static Integer chineseNumber(String text) {
     try {
       return Integer.valueOf(text);
     } catch (NumberFormatException ignored) {

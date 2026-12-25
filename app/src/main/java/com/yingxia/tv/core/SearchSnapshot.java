@@ -21,6 +21,15 @@ public final class SearchSnapshot {
   private final int total;
   private final List<Result> results = new ArrayList<>();
   private int completed, failures;
+  private final java.util.Set<String> answered = new java.util.HashSet<>();
+  public boolean bySource;
+  public int limit = 24;
+
+  public boolean answered(JSONObject site) { return answered.contains(site.optString("id")); }
+  public void record(JSONObject site, List<JSONObject> videos) {
+    answered.add(site.optString("id"));
+    if (videos == null) failure(); else success(site, videos);
+  }
 
   public SearchSnapshot(String query, int total, int initialFailures) {
     this.query = query;

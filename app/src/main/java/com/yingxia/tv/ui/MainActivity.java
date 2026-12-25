@@ -43,15 +43,20 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
   private boolean catalogLoading, restoringSnapshot;
   private TextView catalogFooter;
   private final List<TextView> nav = new ArrayList<>();
-  private boolean expanded = false, resumedForUpdates;
+  private boolean expanded = false, resumed;
   private HandoffServer handoff;
+  private VideoSearch searchWork;
+  private Runnable refreshEpisodes, resumeSearch;
+
+  private void cancelSearch() {
+    if (searchWork != null) searchWork.cancel();
+    searchWork = null;
+  }
+
   private static final class VoiceVideoSearch {
-    int remaining;
     int score = -1;
     JSONObject site;
     JSONObject video;
-
-    VoiceVideoSearch(int remaining) { this.remaining = remaining; }
   }
   private static final String[] TITLES = {
     "现在观看", "发现", "直播", "音乐", "全局搜索", "点播源", "播放历史", "收藏", "下载", "设置"
@@ -87,7 +92,9 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
     if (handoff == null) handoff = new HandoffServer(this);
     handoff.start();
     XiaoaiBridge.attach(this);
-    resumedForUpdates = true;
+    resumed = true;
+    if (refreshEpisodes != null) refreshEpisodes.run();
+    if (resumeSearch != null && searchWork == null) resumeSearch.run();
     if (app.updates.completedInstall()) {
       app.updates.clearInstallHandoff();
       app.updates.worker.execute(app.updates::clearInstalledApk);
@@ -99,7 +106,8 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
 
   @Override
   protected void onPause() {
-    resumedForUpdates = false;
+    cancelSearch();
+    resumed = false;
     super.onPause();
     if (handoff != null) handoff.close();
   }
@@ -111,7 +119,7 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
         AppUpdate update = app.updates.check();
         if (update == null || !update.newerThan(BuildConfig.VERSION_CODE) || app.updates.deferred(update)) return;
         runOnUiThread(() -> {
-          if (!resumedForUpdates || isFinishing()) return;
+          if (!resumed || isFinishing()) return;
           new AlertDialog.Builder(this).setTitle("发现新版本 " + update.versionName)
               .setMessage("可直接在应用内下载。确认系统安装后，打开新版即可继续使用；订阅、收藏和历史会保留。")
               .setPositiveButton("查看更新", (dialog, which) -> startActivity(new Intent(this, UpdateActivity.class)))
@@ -125,6 +133,7 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
 
   @Override
   protected void onDestroy() {
+    cancelSearch();
     generation++;
     XiaoaiBridge.detach(this);
     if (current() == this) active.clear();
@@ -319,6 +328,8 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
   }
 
   private int page(String routeName, String title, JSONObject arguments, Runnable again) {
+    cancelSearch();
+    resumeSearch = refreshEpisodes = null;
     generation++;
     route = again;
     currentPage = new NavigationSnapshot(routeName, title, arguments);
@@ -1042,15 +1053,7 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
     loading();
     async(
         token,
-        () -> {
-          if (site.length() == 0 || listed.optString("vod_id").isEmpty()) return listed;
-          JSONObject r = app.engine.call(site, Json.obj("ids", listed.optString("vod_id")));
-          List<JSONObject> list = Catalog.videos(r);
-          if (list.isEmpty()) throw new IOException("此点播源没有返回影片详情");
-          JSONObject v = list.get(0);
-          if (v.optString("vod_pic").isEmpty()) v.put("vod_pic", listed.optString("vod_pic"));
-          return v;
-        },
+        () -> app.engine.detail(site, listed),
         video -> {
           loaded();
           loaded(video);
@@ -1108,8 +1111,7 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
                   "kind",
                   "video");
           LinearLayout buttons = horizontal(this);
-          if (!episodes.isEmpty())
-            spaced(buttons, button(this, "▶  立即播放", () -> play(site, video, episodes.get(0))), 12);
+
           TextView favoriteButton =
               button(
                   this,
@@ -1130,79 +1132,110 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
             else body.addView(text(this, "此内容暂未提供可播放的集数", 16, SECONDARY));
             return;
           }
-          LinkedHashMap<String, List<JSONObject>> lines = new LinkedHashMap<>();
-          for (JSONObject e : episodes)
-            lines.computeIfAbsent(e.optString("flag"), k -> new ArrayList<>()).add(e);
-          LinearLayout lineChips = actions();
-          FrameLayout episodeContainer = new FrameLayout(this);
-          body.addView(episodeContainer);
-          for (Map.Entry<String, List<JSONObject>> entry : lines.entrySet())
-            spaced(
-                lineChips,
-                button(
-                    this,
-                    entry.getKey().isEmpty() ? "播放线路" : entry.getKey(),
-                    () -> episodeButtons(episodeContainer, site, video, entry.getValue())),
-                10);
-          episodeButtons(episodeContainer, site, video, lines.values().iterator().next());
+          LinearLayout panel = vertical(this);
+          body.addView(panel);
+          episodePanel(panel, site, video, episodes, buttons);
   }
 
-  private void episodeButtons(
-      FrameLayout container, JSONObject site, JSONObject video, List<JSONObject> episodes) {
+  private void episodePanel(LinearLayout panel, JSONObject site, JSONObject video,
+      List<JSONObject> episodes, LinearLayout buttons) {
+    String id = site.optString("id") + "@" + video.optString("vod_id");
+    Map<String, List<JSONObject>> lines = VideoMatch.lines(episodes);
+    TextView primary = button(this, "立即播放", () -> {});
+    primary.setMaxWidth(dp(this, 285));
+    LinearLayout.LayoutParams primaryParams = new LinearLayout.LayoutParams(-2, -2);
+    primaryParams.rightMargin = dp(this, 12);
+    buttons.addView(primary, 0, primaryParams);
+    refreshEpisodes = () -> {
+      JSONObject history = repo.videoHistory(id, video);
+      JSONObject last = VideoMatch.find(Json.child(history, "episodeInfo"), episodes);
+      JSONObject target = last == null ? episodes.get(0) : last;
+      if (last != null && history.optBoolean("completed")) {
+        List<JSONObject> line = lines.get(last.optString("flag"));
+        int next = line.indexOf(last) + 1;
+        if (next < line.size()) target = line.get(next);
+      }
+      final JSONObject start = target;
+      String action = last == null ? "立即播放" : (history.optBoolean("completed")
+          ? (start == last ? "重新播放 " : "播放下一集 ") : "继续观看 ") + start.optString("name");
+      primary.setText("▶  " + action);
+      primary.setContentDescription(action);
+      primary.setOnClickListener(v -> play(site, video, start));
+      panel.removeAllViews();
+      LinearLayout chips = horizontal(this);
+      panel.addView(rail(this, chips));
+      FrameLayout container = new FrameLayout(this);
+      panel.addView(container);
+      for (Map.Entry<String, List<JSONObject>> entry : lines.entrySet()) {
+        String line = entry.getKey();
+        spaced(chips, button(this, line.isEmpty() ? "播放线路" : line,
+            () -> episodeButtons(container, site, video, entry.getValue(), history, start)), 10);
+      }
+      episodeButtons(container, site, video, lines.get(start.optString("flag")), history, start);
+    };
+    refreshEpisodes.run();
+  }
+
+  private void episodeButtons(FrameLayout container, JSONObject site, JSONObject video,
+      List<JSONObject> episodes, JSONObject history, JSONObject start) {
+    JSONObject match = VideoMatch.onLine(start, episodes);
+    episodePage(container, site, video, episodes, history, match,
+        Math.max(0, episodes.indexOf(match)) / 30);
+  }
+
+  private void episodePage(FrameLayout container, JSONObject site, JSONObject video,
+      List<JSONObject> episodes, JSONObject history, JSONObject current, int page) {
     container.removeAllViews();
     LinearLayout list = vertical(this);
     container.addView(list);
+    if (episodes.size() > 30) {
+      LinearLayout pages = horizontal(this);
+      HorizontalScrollView strip = rail(this, pages);
+      list.addView(strip);
+      for (int i = 0; i < episodes.size(); i += 30) {
+        int index = i / 30;
+        TextView chip = button(this, (index == page ? "● " : "") + (i + 1) + "–" + Math.min(i + 30, episodes.size()),
+            () -> {
+              episodePage(container, site, video, episodes, history, current, index);
+              View selected = container.findViewWithTag("active-episode-page");
+              if (selected != null) selected.requestFocus();
+            });
+        spaced(pages, chip, 8);
+        if (index == page) {
+          chip.setTag("active-episode-page");
+          strip.post(() -> strip.scrollTo(chip.getLeft(), 0));
+        }
+      }
+    }
+    int width = (int) (getResources().getDisplayMetrics().widthPixels
+        / getResources().getDisplayMetrics().density) - 150;
+    int cols = Math.max(2, width / 172);
     LinearLayout row = null;
-    int cols =
-        Math.max(
-            3,
-            ((int)
-                        (getResources().getDisplayMetrics().widthPixels
-                            / getResources().getDisplayMetrics().density)
-                    - 140)
-                / 140);
-    for (int i = 0; i < episodes.size(); i++) {
-      if (i % cols == 0) {
+    for (int i = page * 30; i < Math.min(episodes.size(), (page + 1) * 30); i++) {
+      if ((i - page * 30) % cols == 0) {
         row = horizontal(this);
         list.addView(row);
         gap(list, 12);
       }
       JSONObject episode = episodes.get(i);
-      TextView b = button(this, episode.optString("name"), () -> play(site, video, episode));
-      b.setOnLongClickListener(
-          v -> {
-            downloadEpisode(site, video, episode);
-            return true;
-          });
-      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(this, 125), -2);
+      TextView b = button(this, (episode == current ? "▶ " : "") + PlaybackHistory.label(history, episode),
+          () -> play(site, video, episode));
+      pad(b, 6, 8);
+      b.setOnLongClickListener(v -> { downloadEpisode(site, video, episode); return true; });
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(this, width / cols - 10), -2);
       lp.rightMargin = dp(this, 10);
       row.addView(b, lp);
     }
   }
 
   private void play(JSONObject site, JSONObject video, JSONObject episode) {
-    int token = generation;
+    cancelSearch();
     toast("正在准备播放…");
-    async(
-        token,
-        () -> app.engine.playback(site, video, episode),
-        play -> {
-          JSONObject history = repo.history(play.optString("historyId", play.optString("id")));
-          JSONObject previous = Json.child(history, "episodeInfo");
-          boolean sameEpisode =
-              previous.optString("name").equals(episode.optString("name"))
-                  && previous.optString("flag").equals(episode.optString("flag"));
-          try {
-            play.put(
-                "position",
-                !sameEpisode || history.optBoolean("completed") ? 0 : history.optLong("position"));
-          } catch (JSONException error) {
-            android.util.Log.e("Yingxia.Main", "Cannot restore episode progress", error);
-            toast("无法恢复播放进度，未开始播放");
-            return;
-          }
-          PlayerActivity.open(this, play);
-        });
+    async(generation, () -> {
+      JSONObject play = app.engine.resolveEpisode(site, video, episode, 0);
+      JSONObject history = repo.videoHistory(play.optString("historyId"), video);
+      return play.put("position", PlaybackHistory.position(history, episode));
+    }, play -> PlayerActivity.open(this, play));
   }
 
   private static boolean resumable(JSONObject item) {
@@ -1488,91 +1521,143 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
     else performSearch(initial);
   }
 
-  private void renderSearchSnapshot(SearchSnapshot search) {
-    body.addView(text(this, search.status(), 14, SECONDARY));
-    gap(body, 16);
-    for (SearchSnapshot.Result result : search.results())
-      appendSearchResult(result.site, result.videos);
-  }
-
-  private void appendSearchResult(JSONObject site, List<JSONObject> shown) {
-    if (!repo.isSourceVisible(site)) return;
-    sectionTitle(site.optString("name"));
-    LinearLayout row = horizontal(this);
-    for (JSONObject video : shown.subList(0, Math.min(12, shown.size())))
-      spaced(
-          row,
-          card(
-              this,
-              video.optString("vod_name"),
-              video.optString("vod_remarks"),
-              video.optString("vod_pic"),
-              130,
-              195,
-              () -> push(() -> details(site, video))),
-          16);
-    body.addView(rail(this, row));
-  }
-
   private void performSearch(String query) {
     if (query.isEmpty()) return;
-    int token = ++generation;
+    cancelSearch();
+    resumeSearch = null;
+    generation++;
     while (body.getChildCount() > 4) body.removeViewAt(4);
     List<JSONObject> sites = repo.sites();
     if (sites.isEmpty()) {
       empty("⌕", "先添加一个订阅", "添加点播源后即可搜索。", "添加订阅", this::importDialog);
       return;
     }
-    // Sources in a failure cooldown stay out of this search; a retry asks them again.
-    SourceHealth health = SourceHealth.shared();
-    List<JSONObject> asked = new ArrayList<>();
-    int paused = 0;
-    for (JSONObject site : sites)
-      if (health.shouldSkip(SourceHealth.key(site)))
-        paused++;
-      else asked.add(site);
-    TextView status =
-        text(
-            this,
-            "正在搜索 " + asked.size() + " 个点播源…" + (paused > 0 ? " · " + paused + " 个冷却中" : ""),
-            14,
-            SECONDARY);
-    body.addView(status);
-    gap(body, 16);
-    SearchSnapshot search = new SearchSnapshot(query, asked.size(), paused);
+    int total = sites.size();
+    sites.removeIf(site -> SourceHealth.shared().shouldSkip(SourceHealth.key(site)));
+    SearchSnapshot search = new SearchSnapshot(query, sites.size(), total - sites.size());
     currentPage = new NavigationSnapshot("search", "全局搜索", Json.obj("initial", query));
     route = () -> searchPage(query);
     loaded(search);
-    for (JSONObject site : asked) {
-      String healthKey = SourceHealth.key(site);
-      app.io.execute(
-          () -> {
-            try {
-              List<JSONObject> videos =
-                  Catalog.videos(app.engine.call(site, Json.obj("wd", query, "pg", "1")));
-              health.recordSuccess(healthKey);
-              // The titles that are what was searched for lead; the rest follow, none hidden.
-              videos = TitleMatch.ordered(videos, query, v -> v.optString("vod_name"));
-              final List<JSONObject> shown = videos;
-              runOnUiThread(
-                  () -> {
-                    if (generation != token) return;
-                    search.success(site, shown);
-                    status.setText(search.status());
-                    if (!shown.isEmpty()) appendSearchResult(site, shown);
-                  });
-            } catch (Exception e) {
-              // A busy local runtime is backpressure, not evidence that the remote source failed.
-              if (!JarCallGuard.isBusy(e)) health.recordFailure(healthKey);
-              runOnUiThread(
-                  () -> {
-                    if (generation != token) return;
-                    search.failure();
-                    status.setText(search.status());
-                  });
-            }
-          });
+    renderSearchSnapshot(search);
+  }
+
+  private void renderSearchSnapshot(SearchSnapshot search) {
+    LinearLayout options = actions();
+    TextView mode = button(this, search.bySource ? "按来源 · 切换到按影片" : "按影片 · 切换到按来源", () -> {
+      search.bySource = !search.bySource;
+      searchPage(search.query(), search);
+    });
+    spaced(options, mode, 12);
+    TextView status = text(this, search.status(), 14, SECONDARY);
+    options.addView(status);
+    GroupCards cards = new GroupCards(search);
+    for (SearchSnapshot.Result result : search.results()) cards.append(result.site, result.videos);
+    resumeSearch = () -> {
+      List<JSONObject> asked = repo.sites();
+      asked.removeIf(site -> search.answered(site) || SourceHealth.shared().shouldSkip(SourceHealth.key(site)));
+      if (asked.isEmpty()) {
+        if (search.results().isEmpty()) status.setText(search.status() + " · 暂无结果");
+        return;
+      }
+      searchWork = new VideoSearch(asked);
+      searchWork.start(search.query(), (site, videos, done) -> {
+        search.record(site, videos);
+        status.setText(search.status() + (done && search.results().isEmpty() ? " · 暂无结果" : ""));
+        if (videos != null && !videos.isEmpty()) cards.append(site, videos);
+      });
+    };
+    resumeSearch.run();
+  }
+
+  private final class GroupCards {
+    final VideoGroups groups = new VideoGroups();
+    final SearchSnapshot search;
+    final List<TextView> captions = new ArrayList<>();
+    final int columns, width;
+    final TextView more;
+    LinearLayout row;
+
+    GroupCards(SearchSnapshot snapshot) {
+      search = snapshot;
+      int available = (int) (getResources().getDisplayMetrics().widthPixels
+          / getResources().getDisplayMetrics().density) - 150;
+      columns = Math.max(3, Math.min(6, available / 158));
+      width = (available - (columns - 1) * 18) / columns;
+      more = button(MainActivity.this, "显示更多影片", () -> { search.limit += 24; render(); });
+      more.setVisibility(View.GONE);
+      body.addView(more);
     }
+
+    void append(JSONObject site, List<JSONObject> videos) {
+      if (!repo.isSourceVisible(site)) return;
+      if (search.bySource) {
+        sectionTitle(site.optString("name"));
+        LinearLayout strip = horizontal(MainActivity.this);
+        appendBatch(strip, site, videos, 0);
+        body.addView(rail(MainActivity.this, strip));
+      } else {
+        groups.add(site, videos);
+        render();
+      }
+    }
+
+    void appendBatch(LinearLayout strip, JSONObject site, List<JSONObject> videos, int start) {
+      int end = Math.min(start + 12, videos.size());
+      for (JSONObject video : videos.subList(start, end))
+        spaced(strip, card(MainActivity.this, video.optString("vod_name"), video.optString("vod_remarks"),
+            video.optString("vod_pic"), 130, 195, () -> push(() -> details(site, video))), 16);
+      if (end < videos.size()) spaced(strip, button(MainActivity.this, "更多", () -> {
+        strip.removeViewAt(strip.getChildCount() - 1);
+        appendBatch(strip, site, videos, end);
+        strip.getChildAt(end).requestFocus();
+      }), 12);
+    }
+
+    void render() {
+      List<List<VideoGroups.Source>> entries = groups.entries();
+      for (int i = 0; i < Math.min(search.limit, entries.size()); i++) {
+        List<VideoGroups.Source> group = entries.get(i);
+        JSONObject video = group.get(0).video;
+        if (i == captions.size()) {
+          if (i % columns == 0) {
+            row = horizontal(MainActivity.this);
+            pad(row, 0, 6);
+            body.addView(row, body.indexOfChild(more));
+          }
+          LinearLayout box = vertical(MainActivity.this);
+          View tile = card(MainActivity.this, video.optString("vod_name"), "", video.optString("vod_pic"),
+              width, (int) (width * 1.5), () -> openGroup(group));
+          box.addView(tile);
+          TextView caption = text(MainActivity.this, "", 13, SECONDARY);
+          caption.setSingleLine(true);
+          captions.add(caption);
+          box.addView(caption, new LinearLayout.LayoutParams(dp(MainActivity.this, width), -2));
+          spaced(row, box, 10);
+        }
+        String year = VideoMatch.year(video);
+        TextView caption = captions.get(i);
+        Set<String> sources = new HashSet<>();
+        for (VideoGroups.Source source : group) sources.add(source.site.optString("id"));
+        caption.setText((year.isEmpty() ? "" : year + " · ") + sources.size() + " 个片源");
+        ((ViewGroup) caption.getParent()).getChildAt(0).setContentDescription(
+            video.optString("vod_name") + " · " + caption.getText());
+      }
+      more.setVisibility(entries.size() > captions.size() ? View.VISIBLE : View.GONE);
+    }
+  }
+
+  private void openGroup(List<VideoGroups.Source> group) {
+    if (group.size() == 1) {
+      VideoGroups.Source source = group.get(0);
+      push(() -> details(source.site, source.video));
+      return;
+    }
+    String[] labels = new String[group.size()];
+    for (int i = 0; i < labels.length; i++) labels[i] = group.get(i).label();
+    new AlertDialog.Builder(this).setTitle("选择片源").setItems(labels, (d, i) -> {
+      VideoGroups.Source source = group.get(i);
+      push(() -> details(source.site, source.video));
+    }).setNegativeButton("返回", null).show();
   }
 
   private String discoverLanguage() {
@@ -1723,9 +1808,13 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
     gap(info, 18);
     info.addView(text(this, item.optString("overview"), 16, SECONDARY));
     gap(info, 24);
-    info.addView(button(this, "⌕  在全部点播源中查找", () -> push(() -> searchPage(item.optString("name")))));
+    info.addView(button(this, "⌕  查看全部片源", () -> push(() -> searchPage(item.optString("name")))));
     hero.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
     body.addView(hero);
+    LinearLayout match = vertical(this);
+    body.addView(match);
+    resumeSearch = () -> matchDiscover(item, match);
+    if (resumed) resumeSearch.run();
     String cast = names(item.opt("cast"), "name");
     if (!cast.isEmpty()) {
       sectionTitle("演员");
@@ -1751,6 +1840,71 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
           s -> s.optString("poster"),
           s -> push(() -> discoverDetail(s)));
     }
+  }
+
+  private void matchDiscover(JSONObject item, LinearLayout panel) {
+    panel.removeAllViews();
+    List<JSONObject> sites = VideoSearch.candidates(item, "");
+    TextView status = text(this, "正在匹配常用片源…", 16, SECONDARY);
+    panel.addView(status);
+    if (sites.isEmpty() || item.optString("name").isEmpty()) {
+      status.setText("暂无可自动匹配的片源");
+      return;
+    }
+    VideoSearch work = new VideoSearch(sites.subList(0, Math.min(4, sites.size())));
+    searchWork = work;
+    // Resolve a good match immediately; a slow, unrelated source must not block the play button.
+    class Matches implements VideoSearch.Listener {
+      final List<VideoGroups.Source> pending = new ArrayList<>();
+      boolean waiting, finished;
+      int attempts;
+
+      @Override public void answer(JSONObject site, List<JSONObject> videos, boolean done) {
+        finished = done;
+        if (videos != null) for (JSONObject video : videos) {
+          if (!VideoMatch.compatible(item, video)) continue;
+          pending.add(new VideoGroups.Source(site, video));
+          if (VideoMatch.confirmed(item, video)) break;
+        }
+        next();
+      }
+
+      void next() {
+        if (work != searchWork || waiting) return;
+        if (attempts >= 4 || (pending.isEmpty() && finished)) {
+          work.cancel();
+          status.setText("未找到匹配的剧集，请查看全部片源");
+          return;
+        }
+        pending.sort(Comparator.comparing((VideoGroups.Source s) -> !VideoMatch.confirmed(item, s.video))
+            .thenComparingInt(s -> sites.indexOf(s.site)));
+        if (pending.isEmpty()) return;
+        VideoGroups.Source source = pending.get(0);
+        if (!finished && !VideoMatch.confirmed(item, source.video)) return;
+        pending.remove(0);
+        waiting = true;
+        attempts++;
+        status.setText("正在读取选集 · " + source.site.optString("name"));
+        async(generation, () -> app.engine.detail(source.site, source.video), video -> {
+          if (work != searchWork) return;
+          List<JSONObject> episodes = Catalog.episodes(video);
+          if (episodes.isEmpty() || !VideoMatch.compatible(item, video)) {
+            waiting = false;
+            next();
+            return;
+          }
+          work.cancel();
+          resumeSearch = null;
+          status.setText("片源：" + source.site.optString("name") + " · " + video.optString("vod_name")
+              + (VideoMatch.confirmed(item, video) ? "" : " · 年份待确认"));
+          LinearLayout controls = horizontal(MainActivity.this), list = vertical(MainActivity.this);
+          panel.addView(controls);
+          panel.addView(list);
+          episodePanel(list, source.site, video, episodes, controls);
+        }, error -> { waiting = false; next(); });
+      }
+    }
+    work.start(item.optString("name"), new Matches());
   }
 
   private static String names(Object value, String key) {
@@ -2523,36 +2677,25 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
       return;
     }
     loading();
-    VoiceVideoSearch state = new VoiceVideoSearch(sites.size());
-    for (JSONObject site : sites) {
-      app.io.execute(() -> {
-        JSONObject best = null;
-        int bestScore = -1;
-        try {
-          List<JSONObject> videos = Catalog.videos(app.engine.call(site, Json.obj("wd", query, "pg", "1")));
-          for (JSONObject video : TitleMatch.ordered(videos, query, v -> v.optString("vod_name"))) {
-            int score = voiceVideoScore(query, video.optString("vod_name"));
-            if (score > bestScore) {
-              best = video;
-              bestScore = score;
-            }
-          }
-        } catch (Exception error) {
-          android.util.Log.d("Yingxia.Voice", "voice video search failed", error);
-        }
-        boolean done;
-        synchronized (state) {
-          if (best != null && bestScore > state.score) {
-            state.score = bestScore;
+    resumeSearch = () -> {
+      VoiceVideoSearch state = new VoiceVideoSearch();
+      searchWork = new VideoSearch(sites);
+      searchWork.start(query, (site, videos, done) -> {
+        if (videos != null) for (JSONObject video : videos) {
+          int score = voiceVideoScore(query, video.optString("vod_name"));
+          if (score > state.score) {
+            state.score = score;
             state.site = site;
-            state.video = best;
+            state.video = video;
           }
-          state.remaining--;
-          done = state.remaining == 0;
         }
-        if (done) runOnUiThread(() -> finishVoiceVideo(token, query, state));
+        if (done) {
+          resumeSearch = null;
+          finishVoiceVideo(token, query, state);
+        }
       });
-    }
+    };
+    resumeSearch.run();
   }
 
   private void finishVoiceVideo(int token, String query, VoiceVideoSearch state) {
@@ -2590,7 +2733,7 @@ public final class MainActivity extends Activity implements XiaoaiBridge.Target 
       JSONObject video = details.isEmpty() ? listed : details.get(0);
       List<JSONObject> episodes = Catalog.episodes(video);
       if (episodes.isEmpty()) throw new IOException("这个影视条目没有可播放集数");
-      return app.engine.playback(site, video, episodes.get(0));
+      return app.engine.resolveEpisode(site, video, episodes.get(0), 0);
     }, play -> {
       bringToFront();
       PlayerActivity.open(this, play);
